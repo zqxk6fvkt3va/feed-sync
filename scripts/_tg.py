@@ -147,34 +147,51 @@ def _grab(url):
     return None
 
 
-# fastpic layout:  /<kind>/YYYY/MMDD/HASH.jpg
-#   thumb variants keep a two-char shard dir:  /thumb/YYYY/MMDD/xx/HASH.jpeg
-#   the full-size copy never does and is always .jpg
-_FASTPIC = re.compile(
-    r"https?://(?P<host>i\d+\.fastpic\.org)/(?:thumb|big)/"
-    r"(?P<date>\d{4}/\d{4})/(?P<shard>[0-9a-f]{2}/)?(?P<hash>[0-9a-f]+)"
-    r"\.(?:jpe?g|png)", re.I)
+# fastpic serves three copies. The tiny `thumb` and the medium `big` are both
+# public and unauthenticated; the true original sits behind the viewer page and
+# needs a one-time token, which is why a bare /big/ guess 404s.
+_VIEWER = re.compile(
+    r"https?://fastpic\.org/view/\d+/(?P<date>\d{4}/\d{4})/(?P<hash>[0-9a-f_]+)"
+    r"\.(?:jpe?g|png)\.html", re.I)
 
 
-def upgrade(url):
-    """Return the full-resolution variant of a fastpic URL."""
-    m = _FASTPIC.match(url)
-    if not m:
-        return url
-    shard = m.group("shard") or ""
-    return (f"https://{m.group('host')}/big/{m.group('date')}/"
-            f"{shard}{m.group('hash')}.jpg")
+def _resolve_viewer(session, viewer_url):
+    """Two-step: grab the token the page links to, then read the real <img src>."""
+    try:
+        h1 = session.get(viewer_url, timeout=30).text
+    except Exception:
+        return None
+    tok = re.search(r'href="' + re.escape(viewer_url) + r'\?([a-z0-9]+=[0-9a-f]+)"', h1)
+    if not tok:
+        return None
+    try:
+        h2 = session.get(f"{viewer_url}?{tok.group(1)}", timeout=30).text
+    except Exception:
+        return None
+    m = re.search(r'<img src="(https://i\d+\.fastpic\.org/big/[^"]+?)"', h2)
+    return m.group(1).replace("&amp;", "&") if m else None
+
+
+def upgrade(url, session=None):
+    """Best-effort full-resolution URL for one photo reference."""
+    if _VIEWER.match(url):
+        got = _resolve_viewer(session or requests.Session(), url)
+        if got:
+            return got
+    return url
 
 
 def prepare_photos(urls, log=True):
-    """Fetch every photo at its highest available resolution.
+    """Fetch every photo, resolving viewer pages to the full-size original.
 
-    Only files that are genuinely unusable are dropped; nothing is resized.
+    Nothing is resized or re-encoded; only genuinely unusable files are dropped.
     """
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://fastpic.org/"})
     blobs, digest = [], set()
     dropped = 0
     for u in urls:
-        raw = _grab(upgrade(u))
+        raw = _grab(upgrade(u, s))
         if not raw:
             dropped += 1
             continue
@@ -187,8 +204,9 @@ def prepare_photos(urls, log=True):
             continue
         digest.add(d)
         blobs.append(b)
-    if log and dropped:
-        print(f"photos: {len(blobs)} usable, {dropped} unusable", file=sys.stderr)
+    if log:
+        print(f"photos: {len(blobs)} usable, {dropped} unusable "
+              f"(of {len(urls)})", file=sys.stderr)
     return blobs
 
 
