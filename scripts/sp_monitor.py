@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 import requests
 
-from _gh_state import h as hid, load_state, save_state
+from _gh_state import h as hid, load_state, save_state, acquire_lock, release_lock
 
 SITE = "https://sweet-pornstars.com"
 STATE_NAME = "scenes.json"
@@ -121,6 +121,17 @@ def detail(s, sc):
 
 
 def main():
+    lock = acquire_lock()
+    if lock is None:
+        print("another run holds the lock, skipping", file=sys.stderr)
+        return 0
+    try:
+        return _run()
+    finally:
+        release_lock()
+
+
+def _run():
     s = requests.Session()
     s.headers.update({"User-Agent": UA, "Accept": "application/json"})
 
