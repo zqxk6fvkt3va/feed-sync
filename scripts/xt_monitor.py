@@ -67,8 +67,13 @@ def solve_antibot(s, attempts=3):
         if not cands:
             time.sleep(3)
             continue
-        data = (static + f"&country=SE&ip=172.166.156.164&v=9.070"
-                f"&cid={ts}.{random.randint(1000, 9999)}&ptr=172.166.156.164"
+        # country/ip are templated server-side per requester: hardcoding a
+        # foreign IP makes the challenge reject the click (works locally,
+        # fails on any other host such as a CI runner).
+        cm = re.search(r"&country=([A-Z]{2})&ip=([\d.]+)&", html)
+        country, ip = (cm.group(1), cm.group(2)) if cm else ("US", "0.0.0.0")
+        data = (static + f"&country={country}&ip={ip}&v=9.070"
+                f"&cid={ts}.{random.randint(1000, 9999)}&ptr={ip}"
                 f"&w=1280&h=720&cw=1280&ch=720&co=24&pi=24&ref="
                 f"&accept=text%2Fhtml%2Capplication%2Fxhtml%2Bxml"
                 f"&tz=Europe%2FMoscow&ipdbc=&ipv4=&rct=&cookieoff=0")
