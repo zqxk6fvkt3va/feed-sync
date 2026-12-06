@@ -153,13 +153,18 @@ def detail(s, tid):
     html = s.get(f"{SITE}{tid}-f.html", headers=H, timeout=30).text
     rows = dict(re.findall(r'<span class="post-b">([^<]+)</span>:\s*([^<]*)<', html))
 
-    # Each content photo is either a bare <var class="postImg" title="URL"> or a
-    # thumbnail wrapped in <a class="postLink" href="..."> pointing at the full
-    # size. Collect the anchor target when present: that is the original.
-    photos = []
-    for m in re.finditer(r'<var class="postImg" title="([^"]+)"', html):
-        url = m.group(1)
-        photos.append(url)
+    # Two shapes in the post body:
+    #   <a class="postLink" href="viewer.html"><var class="postImg" title="thumb">  <- viewer holds the original
+    #   <var class="postImg" title="https://i*.fastpic.org/big/....jpeg">            <- already a decent copy
+    photos, seen = [], set()
+    for m in re.finditer(
+            r'(?:<a[^>]+href="(?P<href>[^"]+)"[^>]*class="postLink"[^>]*>)?\s*'
+            r'<var class="postImg" title="(?P<src>[^"]+)"', html):
+        ref = m.group("href") or m.group("src")
+        if ref in seen:
+            continue
+        seen.add(ref)
+        photos.append(ref)
 
     res = rows.get("Тип видео") or rows.get("Тип HD видео") or ""
     v = rows.get("Видео", "")
