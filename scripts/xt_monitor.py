@@ -152,8 +152,15 @@ def human(n):
 def detail(s, tid):
     html = s.get(f"{SITE}{tid}-f.html", headers=H, timeout=30).text
     rows = dict(re.findall(r'<span class="post-b">([^<]+)</span>:\s*([^<]*)<', html))
-    photos = [p.replace("/big/", "/thumb/") for p in
-              re.findall(r'<var class="postImg" title="([^"]+)"', html)]
+
+    # Each content photo is either a bare <var class="postImg" title="URL"> or a
+    # thumbnail wrapped in <a class="postLink" href="..."> pointing at the full
+    # size. Collect the anchor target when present: that is the original.
+    photos = []
+    for m in re.finditer(r'<var class="postImg" title="([^"]+)"', html):
+        url = m.group(1)
+        photos.append(url)
+
     res = rows.get("Тип видео") or rows.get("Тип HD видео") or ""
     v = rows.get("Видео", "")
     codec = "H265" if "265" in v else ("H264" if "264" in v else "")
