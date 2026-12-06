@@ -23,3 +23,5 @@ Telegram bot. Runs entirely on GitHub Actions, no server required.
 
 No chat id is ever accepted from a caller: `tg()` refuses anything outside
 `ALLOWED_CHATS`.
+
+<!-- trigger 1796560076 -->
