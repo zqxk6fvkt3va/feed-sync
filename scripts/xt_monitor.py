@@ -19,16 +19,12 @@ import numpy as np
 SITE = "https://xxxtorrent.net/"
 CDN = "https://cdncontent.top/opentorrent/"
 from _gh_state import h as hid, load_state, save_state, acquire_lock, release_lock
+import _tg
+from _tg import tg, prepare_photos, send_album
 
 STATE_NAME = "xtorrents.json"
 CHAT = os.environ.get("XT_CHAT_ID", "")
-
-
-TOKEN = os.environ.get("TORR_BOT_TOKEN", "")
-
-# Only the owner's chat may ever receive anything.
-OWNER = os.environ.get("TORR_OWNER_ID", "").strip()
-ALLOWED_CHATS = {x for x in (OWNER, CHAT) if x}
+API = _tg.API
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -169,101 +165,6 @@ def detail(s, tid):
             "photos": photos}, html
 
 
-# ------------------------------------------------------------- telegram
-def tg(method, files=None, **payload):
-    """True only when Telegram actually accepted the message.
-
-    Callers use this to decide whether an item may be marked as delivered, so a
-    400 (bad caption, broken media) must NOT be reported as success and must not
-    be retried forever either.
-    """
-    target = str(payload.get("chat_id", ""))
-    if target not in ALLOWED_CHATS:
-        print(f"TG_BLOCKED: chat {target!r} is not the owner", file=sys.stderr)
-        return False
-    for attempt in range(4):
-        try:
-            js = requests.post(f"{API}/{method}", data=payload, files=files,
-                               timeout=90).json()
-        except Exception as e:
-            print(f"TG_NET {method}: {type(e).__name__}", file=sys.stderr)
-            time.sleep(3 * (attempt + 1))
-            continue
-        if js.get("ok"):
-            return True
-        code = js.get("error_code")
-        if code == 429:
-            # never sleep longer than a runner can afford; give up instead
-            wait = int(js.get("parameters", {}).get("retry_after", 5)) + 2
-            if wait > 30:
-                print(f"TG_RATELIMIT {method}: retry_after={wait}s, giving up",
-                      file=sys.stderr)
-                return False
-            time.sleep(wait)
-            continue
-        print(f"TG_ERROR {method}: {js.get('description')}", file=sys.stderr)
-        return False
-    return False
-
-
-def grab(url):
-    """Fetch a photo ourselves; fastpic blocks Telegram's own fetcher."""
-    try:
-        b = requests.get(url, headers={"User-Agent": UA}, timeout=40).content
-    except Exception:
-        return None
-    if len(b) < 4096:                       # placeholder / dead thumb
-        return None
-    return b
-
-
-def album(photos, caption, max_photos=12, max_singles=3):
-    """Send real media groups. Returns True if at least one chunk landed."""
-    seen_hash = set()
-    blobs = []
-    for p in photos[:max_photos]:
-        b = grab(p)
-        if not b:
-            continue
-        h = hash(b)
-        if h in seen_hash:                  # Telegram rejects duplicate bytes
-            continue
-        seen_hash.add(h)
-        blobs.append(b)
-
-    delivered = False
-    singles_left = max_singles
-    for start in range(0, len(blobs), 10):
-        chunk = blobs[start:start + 10]
-        if not chunk:
-            continue
-        files = {f"p{i}": (f"p{i}.jpg", b, "image/jpeg") for i, b in enumerate(chunk)}
-        media = [{"type": "photo", "media": f"attach://p{i}"} for i in range(len(chunk))]
-        if start == 0:
-            media[0]["caption"] = caption
-            media[0]["parse_mode"] = "HTML"
-        if tg("sendMediaGroup", files=files, chat_id=CHAT,
-              media=json.dumps(media), disable_notification="true"):
-            delivered = True
-            time.sleep(2.5)
-            continue
-        # One bad photo kills the whole group. Fall back to a FEW singles only:
-        # a full 10-photo fallback would multiply the message count and trip the
-        # per-chat rate limit.
-        for i, b in enumerate(chunk):
-            if singles_left <= 0:
-                break
-            singles_left -= 1
-            if tg("sendPhoto", files={"photo": ("p.jpg", b, "image/jpeg")},
-                  chat_id=CHAT, disable_notification="true",
-                  caption=(caption if i == 0 else None),
-                  parse_mode=("HTML" if i == 0 else None)):
-                delivered = True
-            time.sleep(2.5)
-        time.sleep(2.5)
-    return delivered
-
-
 def main():
     lock = acquire_lock()
     if lock is None:
@@ -337,8 +238,9 @@ def _run():
     now = datetime.now(timezone.utc).date().isoformat()
     sent = 0
     for i, o in enumerate(items, 1):
-        cap_text = line_for(i, o)
-        if album(o["photos"], cap_text, max_photos=12, max_singles=3):
+        # every usable photo goes out; caps exist only inside the sender
+        blobs = prepare_photos(o["photos"])
+        if send_album(blobs, line_for(i, o)):
             sent += 1
         seen[hid(o["id"])] = now
         save_state(STATE_NAME, seen)        # incremental: survives a mid-run kill
