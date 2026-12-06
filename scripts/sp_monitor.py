@@ -46,6 +46,17 @@ def detail(s, sc):
     u = f"{SITE}/api/scene/{sc['slug_parent']}/{sc['slug']}/"
     d = s.get(u, timeout=40).json()
     imgs = [SITE + i["image"] for i in d.get("images", [])]
+
+    # The site never exposes a video/trailer file, but it does expose the
+    # producer's own watch page or trailer page. That is the most direct link
+    # that exists, so use it instead of pretending there is a stream.
+    link = ""
+    try:
+        lr = s.get(f"{SITE}/api/redirect/?galleryid={sc['id']}", timeout=25)
+        if lr.ok:
+            link = (lr.json() or {}).get("url", "") or ""
+    except Exception:
+        link = ""
     if not imgs and d.get("poster", {}).get("image"):
         imgs = [SITE + d["poster"]["image"]]
     return {
@@ -56,6 +67,7 @@ def detail(s, sc):
         "images": imgs,
         "site": (d.get("site") or {}).get("site_name", ""),
         "page": f"{SITE}/{sc['slug_parent']}/{sc['slug']}/",
+        "watch": link,
     }
 
 
@@ -107,7 +119,8 @@ def _run():
             f'👤 {esc(o["pornstars"] or o["actors"])}' if (o["pornstars"] or o["actors"]) else "",
             f'📂 {esc(o["cats"])}' if o["cats"] else "",
             f'🔖 {esc(", ".join(o["tags"]))}' if o["tags"] else "",
-            f'🔗 <a href="{o["page"]}">صفحه</a>',
+            f'🔗 <a href="{o["page"]}">صفحه</a>'
+            + (f' | <a href="{o["watch"]}">تماشا / تریلر</a>' if o.get("watch") else ""),
         ]
         tg("sendMessage", chat_id=CHAT, text="\n".join(x for x in lines if x),
            parse_mode="HTML", disable_web_page_preview="true")
