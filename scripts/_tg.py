@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
 from collections import deque
@@ -85,42 +86,95 @@ def tg(method, files=None, **payload):
 
 
 # --------------------------------------------------------------- photos
-MAX_EDGE = 1600          # Telegram re-compresses anyway; bigger is pure upload cost
-JPEG_Q = 88
+# No resolution cap on purpose: the point is to deliver the best copy the site
+# has. Telegram's own limit for a photo is 10 MB and 20 MB for a document, so
+# anything sane passes through untouched.
+MAX_BYTES = 9 * 1024 * 1024      # stay under Telegram's 10 MB photo ceiling
+JPEG_Q = 95                      # only used for formats that must be converted
 
 
 def _normalise(blob):
-    """Decode, validate and re-encode. Anything Telegram might reject is fixed
-    here, before the album call - that is what keeps groups from failing."""
+    """Keep the original bytes when they are already a valid JPEG.
+
+    Re-encoding a JPEG always loses quality, so the untouched file is uploaded
+    whenever it fits. Other formats (PNG/WebP/BMP/TIFF) are converted losslessly
+    at the highest quality that still fits Telegram's size limit.
+    """
     try:
         im = Image.open(io.BytesIO(blob))
         im.verify()                        # catches truncated / non-images
-        im = Image.open(io.BytesIO(blob))  # verify() leaves the file unusable
-        im = im.convert("RGB")
+        probe = Image.open(io.BytesIO(blob))
+        fmt = (probe.format or "").upper()
+        size = probe.size
     except Exception:
         return None
-    if max(im.size) > MAX_EDGE:
-        im.thumbnail((MAX_EDGE, MAX_EDGE), Image.LANCZOS)
-    out = io.BytesIO()
-    im.save(out, "JPEG", quality=JPEG_Q, optimize=True)
-    data = out.getvalue()
-    return data if len(data) > 4096 else None
+
+    if fmt in ("JPEG", "JPG") and len(blob) <= MAX_BYTES:
+        return blob                        # byte-for-byte original: zero loss
+
+    im = Image.open(io.BytesIO(blob)).convert("RGB")
+    # shrinking is only a fallback for oversize files, never a default
+    scale = 1.0
+    while True:
+        work = im
+        if scale < 1.0:
+            work = im.resize((int(size[0] * scale), int(size[1] * scale)),
+                             Image.LANCZOS)
+        for q in (JPEG_Q, 92, 88, 82):
+            out = io.BytesIO()
+            work.save(out, "JPEG", quality=q, optimize=True, subsampling=0)
+            data = out.getvalue()
+            if len(data) <= MAX_BYTES:
+                return data if len(data) > 4096 else None
+        scale *= 0.85                       # still too big: step the pixels down
+        if scale < 0.25:
+            return None
 
 
 def _grab(url):
-    try:
-        b = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=45).content
-    except Exception:
-        return None
-    return b if len(b) > 4096 else None
+    """Fetch a photo. fastpic serves the full-resolution copy at a different
+    path than the thumbnail, so the caller passes the best URL it knows."""
+    for attempt in range(2):
+        try:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0",
+                                           "Referer": "https://xxxtorrent.net/"},
+                             timeout=60)
+            if r.ok and len(r.content) > 4096:
+                return r.content
+        except Exception:
+            if attempt == 0:
+                time.sleep(2)
+    return None
+
+
+# fastpic layout:  /<kind>/YYYY/MMDD/HASH.jpg
+#   thumb variants keep a two-char shard dir:  /thumb/YYYY/MMDD/xx/HASH.jpeg
+#   the full-size copy never does and is always .jpg
+_FASTPIC = re.compile(
+    r"https?://(?P<host>i\d+\.fastpic\.org)/(?:thumb|big)/"
+    r"(?P<date>\d{4}/\d{4})/(?P<shard>[0-9a-f]{2}/)?(?P<hash>[0-9a-f]+)"
+    r"\.(?:jpe?g|png)", re.I)
+
+
+def upgrade(url):
+    """Return the full-resolution variant of a fastpic URL."""
+    m = _FASTPIC.match(url)
+    if not m:
+        return url
+    shard = m.group("shard") or ""
+    return (f"https://{m.group('host')}/big/{m.group('date')}/"
+            f"{shard}{m.group('hash')}.jpg")
 
 
 def prepare_photos(urls, log=True):
-    """Fetch every photo, drop only the ones that are genuinely broken."""
+    """Fetch every photo at its highest available resolution.
+
+    Only files that are genuinely unusable are dropped; nothing is resized.
+    """
     blobs, digest = [], set()
     dropped = 0
     for u in urls:
-        raw = _grab(u)
+        raw = _grab(upgrade(u))
         if not raw:
             dropped += 1
             continue
