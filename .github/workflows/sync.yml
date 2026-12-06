@@ -5,6 +5,9 @@ on:
     # GitHub cron is UTC and "best effort" (a few minutes of drift is normal).
     - cron: "0 */2 * * *"
   workflow_dispatch:        # manual run from the Actions tab
+  push:
+    branches: [main]
+    # state commits say "[skip ci]", so they never loop back into this job
 
 concurrency:
   group: feed-sync
