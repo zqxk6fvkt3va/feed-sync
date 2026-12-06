@@ -33,7 +33,7 @@ H = {"User-Agent": UA,
      "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
      "Upgrade-Insecure-Requests": "1",
      "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
-API = f"https://api.telegram.org/bot{TOKEN}"
+API = _tg.API
 
 try:
     from html import escape as esc
