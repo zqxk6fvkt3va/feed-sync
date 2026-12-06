@@ -1,0 +1,44 @@
+name: feed-sync
+
+on:
+  schedule:
+    # GitHub cron is UTC and "best effort" (a few minutes of drift is normal).
+    - cron: "0 */2 * * *"
+  workflow_dispatch:        # manual run from the Actions tab
+
+concurrency:
+  group: feed-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write           # needed to commit the state file back
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install deps
+        run: pip install --quiet requests pillow numpy
+
+      - name: Run monitors
+        env:
+          TORR_BOT_TOKEN: ${{ secrets.TORR_BOT_TOKEN }}
+          TORR_OWNER_ID: ${{ secrets.TORR_OWNER_ID }}
+          XT_CHAT_ID: ${{ secrets.TORR_OWNER_ID }}
+          SP_CHAT_ID: ${{ secrets.TORR_OWNER_ID }}
+          GH_PAT: ${{ secrets.STATE_TOKEN }}
+          SP_MAX: "12"
+        working-directory: scripts
+        run: |
+          set +e
+          python xt_monitor.py; echo "xt exit=$?"
+          python sp_monitor.py; echo "sp exit=$?"
