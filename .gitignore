@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+torr_bot.json
+gh_pat.txt
+seen*.json
+*.log
