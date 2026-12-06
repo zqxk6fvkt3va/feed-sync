@@ -171,25 +171,39 @@ def detail(s, tid):
 
 # ------------------------------------------------------------- telegram
 def tg(method, files=None, **payload):
-    # HARD GATE: never post anywhere except the owner's chat, whatever the caller passes.
+    """True only when Telegram actually accepted the message.
+
+    Callers use this to decide whether an item may be marked as delivered, so a
+    400 (bad caption, broken media) must NOT be reported as success and must not
+    be retried forever either.
+    """
     target = str(payload.get("chat_id", ""))
     if target not in ALLOWED_CHATS:
         print(f"TG_BLOCKED: chat {target!r} is not the owner", file=sys.stderr)
-        return None
-    for _ in range(4):
+        return False
+    for attempt in range(4):
         try:
-            r = requests.post(f"{API}/{method}", data=payload, files=files, timeout=90)
-            js = r.json()
-        except Exception:
-            time.sleep(3); continue
+            js = requests.post(f"{API}/{method}", data=payload, files=files,
+                               timeout=90).json()
+        except Exception as e:
+            print(f"TG_NET {method}: {type(e).__name__}", file=sys.stderr)
+            time.sleep(3 * (attempt + 1))
+            continue
         if js.get("ok"):
-            return js
-        if js.get("error_code") == 429:
-            time.sleep(int(js.get("parameters", {}).get("retry_after", 5)) + 2)
+            return True
+        code = js.get("error_code")
+        if code == 429:
+            # never sleep longer than a runner can afford; give up instead
+            wait = int(js.get("parameters", {}).get("retry_after", 5)) + 2
+            if wait > 30:
+                print(f"TG_RATELIMIT {method}: retry_after={wait}s, giving up",
+                      file=sys.stderr)
+                return False
+            time.sleep(wait)
             continue
         print(f"TG_ERROR {method}: {js.get('description')}", file=sys.stderr)
-        return None
-    return None
+        return False
+    return False
 
 
 def grab(url):
@@ -203,11 +217,11 @@ def grab(url):
     return b
 
 
-def album(photos, caption):
-    """Real media groups. Bytes are uploaded (nothing kept on disk)."""
+def album(photos, caption, max_photos=12, max_singles=3):
+    """Send real media groups. Returns True if at least one chunk landed."""
     seen_hash = set()
     blobs = []
-    for p in photos:
+    for p in photos[:max_photos]:
         b = grab(p)
         if not b:
             continue
@@ -217,6 +231,8 @@ def album(photos, caption):
         seen_hash.add(h)
         blobs.append(b)
 
+    delivered = False
+    singles_left = max_singles
     for start in range(0, len(blobs), 10):
         chunk = blobs[start:start + 10]
         if not chunk:
@@ -226,17 +242,26 @@ def album(photos, caption):
         if start == 0:
             media[0]["caption"] = caption
             media[0]["parse_mode"] = "HTML"
-        ok = tg("sendMediaGroup", files=files, chat_id=CHAT,
-                media=json.dumps(media), disable_notification="true")
-        if not ok and len(chunk) > 1:
-            # one bad photo kills the whole group — fall back to singles
-            for i, b in enumerate(chunk):
-                tg("sendPhoto", files={"photo": ("p.jpg", b, "image/jpeg")},
-                   chat_id=CHAT, disable_notification="true",
-                   caption=(caption if i == 0 else None),
-                   parse_mode=("HTML" if i == 0 else None))
-                time.sleep(2.5)
+        if tg("sendMediaGroup", files=files, chat_id=CHAT,
+              media=json.dumps(media), disable_notification="true"):
+            delivered = True
+            time.sleep(2.5)
+            continue
+        # One bad photo kills the whole group. Fall back to a FEW singles only:
+        # a full 10-photo fallback would multiply the message count and trip the
+        # per-chat rate limit.
+        for i, b in enumerate(chunk):
+            if singles_left <= 0:
+                break
+            singles_left -= 1
+            if tg("sendPhoto", files={"photo": ("p.jpg", b, "image/jpeg")},
+                  chat_id=CHAT, disable_notification="true",
+                  caption=(caption if i == 0 else None),
+                  parse_mode=("HTML" if i == 0 else None)):
+                delivered = True
+            time.sleep(2.5)
         time.sleep(2.5)
+    return delivered
 
 
 def main():
@@ -270,8 +295,23 @@ def _run():
     if not new:
         return 0
 
+    # HARD CAP. Every item costs one message + 1-3 albums, so a big backlog is
+    # what actually blows the 25-minute runner budget and the per-chat rate
+    # limit. Six per run keeps a single run well under both.
+    cap = int(os.environ.get("XT_MAX", "6"))
+    todo = new[:cap]
+    if len(new) > cap:
+        print(f"{len(new) - cap} more items deferred to the next run",
+              file=sys.stderr)
+
+    def line_for(i, o):
+        return (f'{i}. • <a href="{CDN}torrent.php?id={o["id"]}">{esc(o["title"])}</a>'
+                f' — {o["size"]}'
+                + (f' | {esc(o["quality"])}' if o["quality"] else "")
+                + f' | <a href="{SITE}{o["id"]}-f.html">info</a>')
+
     items = []
-    for r in new[:15]:
+    for r in todo:
         try:
             size = real_size(r["id"])
             info, _ = detail(s, r["id"])
@@ -284,29 +324,27 @@ def _run():
     if not items:
         return 0
 
+    # 1. the collapsible index, best effort (its failure must not stop the run)
     lines = [f"📦 <b>{len(items)} تورنت جدید</b>", "<blockquote expandable>"]
-    for i, o in enumerate(items, 1):
-        lines.append(
-            f'{i}. • <a href="{CDN}torrent.php?id={o["id"]}">{esc(o["title"])}</a>'
-            f' — {o["size"]}'
-            + (f' | {esc(o["quality"])}' if o["quality"] else "")
-            + f' | <a href="{SITE}{o["id"]}-f.html">info</a>')
+    lines += [line_for(i, o) for i, o in enumerate(items, 1)]
     lines.append("</blockquote>")
-    tg("sendMessage", chat_id=CHAT, text="\n".join(lines),
-       parse_mode="HTML", disable_web_page_preview="true")
-    time.sleep(2.5)
+    if tg("sendMessage", chat_id=CHAT, text="\n".join(lines),
+          parse_mode="HTML", disable_web_page_preview="true"):
+        time.sleep(2.5)
 
-    for i, o in enumerate(items, 1):
-        cap = (f'{i}. <a href="{CDN}torrent.php?id={o["id"]}">{esc(o["title"])}</a>'
-               f' — {o["size"]}'
-               + (f' | {esc(o["quality"])}' if o["quality"] else "")
-               + f' | <a href="{SITE}{o["id"]}-f.html">info</a>')
-        album(o["photos"][:20], cap)
-
+    # 2. one album per item, marking each one as delivered the moment it lands.
+    # A timeout or crash mid-way therefore never replays what already arrived.
     now = datetime.now(timezone.utc).date().isoformat()
-    for o in items:
+    sent = 0
+    for i, o in enumerate(items, 1):
+        cap_text = line_for(i, o)
+        if album(o["photos"], cap_text, max_photos=12, max_singles=3):
+            sent += 1
         seen[hid(o["id"])] = now
-    save_state(STATE_NAME, seen)
+        save_state(STATE_NAME, seen)        # incremental: survives a mid-run kill
+        time.sleep(1.5)
+
+    print(f"delivered {sent}/{len(items)}", file=sys.stderr)
     return 0
 
 
