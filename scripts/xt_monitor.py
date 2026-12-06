@@ -18,7 +18,7 @@ import numpy as np
 
 SITE = "https://xxxtorrent.net/"
 CDN = "https://cdncontent.top/opentorrent/"
-from _gh_state import h as hid, load_state, save_state
+from _gh_state import h as hid, load_state, save_state, acquire_lock, release_lock
 
 STATE_NAME = "xtorrents.json"
 CHAT = os.environ.get("XT_CHAT_ID", "")
@@ -235,6 +235,17 @@ def album(photos, caption):
 
 
 def main():
+    lock = acquire_lock()
+    if lock is None:
+        print("another run holds the lock, skipping", file=sys.stderr)
+        return 0
+    try:
+        return _run()
+    finally:
+        release_lock()
+
+
+def _run():
     s = requests.Session()
     if not solve_antibot(s):
         print("XXTORRENT_ERROR: antibot not solved", file=sys.stderr)
