@@ -33,6 +33,10 @@ ALLOWED_CHATS = {x for x in (OWNER, CHAT) if x}
 # comfortably under both while still finishing a 100-photo album in ~10 calls.
 MIN_GAP = float(os.environ.get("TG_MIN_GAP", "2.5"))
 PER_MINUTE = int(os.environ.get("TG_PER_MINUTE", "18"))
+# One stuck upload must not stall the whole run: bound each socket read and each
+# logical call, instead of letting requests hang for two minutes at a time.
+REQUEST_TIMEOUT = int(os.environ.get("TG_REQUEST_TIMEOUT", "45"))
+CALL_BUDGET = int(os.environ.get("TG_CALL_BUDGET", "150"))
 
 _calls = deque()
 
@@ -59,11 +63,15 @@ def tg(method, files=None, **payload):
         print(f"TG_BLOCKED: chat {target!r} is not the owner", file=sys.stderr)
         return False
 
-    for attempt in range(5):
+    call_deadline = time.time() + CALL_BUDGET
+    for attempt in range(4):
+        if time.time() > call_deadline:
+            print(f"TG_SLOW {method}: giving up after {CALL_BUDGET:.0f}s", file=sys.stderr)
+            return False
         _pace()
         try:
             js = requests.post(f"{API}/{method}", data=payload, files=files,
-                               timeout=120).json()
+                               timeout=REQUEST_TIMEOUT).json()
         except Exception as e:
             print(f"TG_NET {method}: {type(e).__name__}", file=sys.stderr)
             time.sleep(3 * (attempt + 1))
@@ -89,7 +97,7 @@ def tg(method, files=None, **payload):
 # No resolution cap on purpose: the point is to deliver the best copy the site
 # has. Telegram's own limit for a photo is 10 MB and 20 MB for a document, so
 # anything sane passes through untouched.
-MAX_BYTES = 9 * 1024 * 1024      # stay under Telegram's 10 MB photo ceiling
+MAX_BYTES = 10 * 1024 * 1024     # hard Telegram limit for sendPhoto
 JPEG_Q = 95                      # only used for formats that must be converted
 
 
@@ -111,6 +119,11 @@ def _normalise(blob):
 
     if fmt in ("JPEG", "JPG") and len(blob) <= MAX_BYTES:
         return blob                        # byte-for-byte original: zero loss
+
+    if fmt in ("JPEG", "JPG"):
+        # too big to send as a photo, but still valid: keep it intact so the
+        # caller can deliver it as a document instead of degrading it
+        return blob
 
     im = Image.open(io.BytesIO(blob)).convert("RGB")
     # shrinking is only a fallback for oversize files, never a default
@@ -136,14 +149,16 @@ def _grab(url):
     path than the thumbnail, so the caller passes the best URL it knows."""
     for attempt in range(2):
         try:
+            # A slow/hostile image host must not eat the whole run budget:
+            # 25 photos x 60s of dead time is 25 minutes on its own.
             r = requests.get(url, headers={"User-Agent": "Mozilla/5.0",
                                            "Referer": "https://xxxtorrent.net/"},
-                             timeout=60)
+                             timeout=20)
             if r.ok and len(r.content) > 4096:
                 return r.content
         except Exception:
             if attempt == 0:
-                time.sleep(2)
+                time.sleep(1)
     return None
 
 
@@ -181,16 +196,24 @@ def upgrade(url, session=None):
     return url
 
 
-def prepare_photos(urls, log=True):
+def prepare_photos(urls, log=True, deadline=None):
     """Fetch every photo, resolving viewer pages to the full-size original.
 
     Nothing is resized or re-encoded; only genuinely unusable files are dropped.
+    `deadline` is a wall-clock budget in seconds: once it is gone the remaining
+    photos are skipped rather than letting one slow host eat the whole run.
     """
     s = requests.Session()
     s.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://fastpic.org/"})
     blobs, digest = [], set()
-    dropped = 0
+    dropped = skipped = 0
+    started = time.time()
     for u in urls:
+        if deadline and time.time() - started > deadline:
+            skipped = len(urls) - (len(blobs) + dropped)
+            print(f"photos: budget {deadline:.0f}s exhausted, skipping {skipped}",
+                  file=sys.stderr)
+            break
         raw = _grab(upgrade(u, s))
         if not raw:
             dropped += 1
@@ -226,6 +249,20 @@ def _send_range(blobs, caption, sent):
         return sent
 
     if len(blobs) <= 10:
+        # Telegram refuses >10 MB photos outright, so send those as documents.
+        photos = [b for b in blobs if len(b) <= MAX_BYTES]
+        oversize = [b for b in blobs if len(b) > MAX_BYTES]
+        if oversize:
+            for i, b in enumerate(oversize):
+                if tg("sendDocument",
+                      files={"document": (f"photo{i}.jpg", b, "image/jpeg")},
+                      chat_id=CHAT, disable_notification="true",
+                      caption=(caption if i == 0 and not photos else None),
+                      parse_mode="HTML" if caption and not photos else None):
+                    sent[0] += 1
+            if photos:
+                _send_range(photos, caption if not oversize else None, sent)
+            return sent
         if _group(blobs, caption):
             sent[0] += len(blobs)
             return sent
