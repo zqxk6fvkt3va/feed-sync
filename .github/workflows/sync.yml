@@ -3,7 +3,7 @@ name: feed-sync
 on:
   schedule:
     # GitHub cron is UTC and "best effort" (a few minutes of drift is normal).
-    - cron: "0 */2 * * *"
+    - cron: "5 * * * *"     # hourly at :05, clear of gallery-sync's :30
   workflow_dispatch:        # manual run from the Actions tab
   push:
     branches: [main]
