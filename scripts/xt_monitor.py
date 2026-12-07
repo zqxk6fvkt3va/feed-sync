@@ -23,6 +23,10 @@ import _tg
 from _tg import tg, prepare_photos, send_album
 
 STATE_NAME = "xtorrents.json"
+# seconds allowed for downloading one item's photos; past that we send what we have
+PHOTO_BUDGET = float(os.environ.get("XT_PHOTO_BUDGET", "240"))
+# whole-run budget; the job is cancelled at 25 min, so stop well before that
+RUN_BUDGET = float(os.environ.get("XT_RUN_BUDGET", "780"))
 CHAT = os.environ.get("XT_CHAT_ID", "")
 API = _tg.API
 
@@ -249,9 +253,16 @@ def _run():
     # A timeout or crash mid-way therefore never replays what already arrived.
     now = datetime.now(timezone.utc).date().isoformat()
     sent = 0
+    run_started = time.time()
     for i, o in enumerate(items, 1):
+        # Stop starting new items when the runner is nearly out of time. Anything
+        # left stays unseen, so the next run picks it up instead of losing it.
+        if time.time() - run_started > RUN_BUDGET:
+            print(f"time budget hit, {len(items) - i + 1} items left for next run",
+                  file=sys.stderr)
+            break
         # every usable photo goes out; caps exist only inside the sender
-        blobs = prepare_photos(o["photos"])
+        blobs = prepare_photos(o["photos"], deadline=PHOTO_BUDGET)
         if send_album(blobs, line_for(i, o)):
             sent += 1
         seen[hid(o["id"])] = now
