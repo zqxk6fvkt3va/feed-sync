@@ -26,3 +26,5 @@ No chat id is ever accepted from a caller: `tg()` refuses anything outside
 
 <!-- trigger 1796560076 -->
 <!-- t1796564698 -->
+
+<!-- 2026-12-07T12:39:54Z -->
