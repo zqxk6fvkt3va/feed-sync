@@ -98,6 +98,12 @@ def tg(method, files=None, **payload):
 # has. Telegram's own limit for a photo is 10 MB and 20 MB for a document, so
 # anything sane passes through untouched.
 MAX_BYTES = 10 * 1024 * 1024     # hard Telegram limit for sendPhoto
+
+# A "photo" is always recompressed by Telegram (~370 KB from a 1 MB original).
+# Documents keep the exact bytes, and sendMediaGroup accepts them too, so the
+# call count is unchanged: 10 files per request, same as photos.
+AS_DOCUMENT = os.environ.get("TG_AS_DOCUMENT", "") == "1"
+DOC_MAX = 49 * 1024 * 1024
 JPEG_Q = 95                      # only used for formats that must be converted
 
 
@@ -117,7 +123,7 @@ def _normalise(blob):
     except Exception:
         return None
 
-    if fmt in ("JPEG", "JPG") and len(blob) <= MAX_BYTES:
+    if fmt in ("JPEG", "JPG") and len(blob) <= (DOC_MAX if AS_DOCUMENT else MAX_BYTES):
         return blob                        # byte-for-byte original: zero loss
 
     if fmt in ("JPEG", "JPG"):
@@ -234,8 +240,9 @@ def prepare_photos(urls, log=True, deadline=None):
 
 
 def _group(blobs, caption):
+    kind = "document" if AS_DOCUMENT else "photo"
     files = {f"p{i}": (f"p{i}.jpg", b, "image/jpeg") for i, b in enumerate(blobs)}
-    media = [{"type": "photo", "media": f"attach://p{i}"} for i in range(len(blobs))]
+    media = [{"type": kind, "media": f"attach://p{i}"} for i in range(len(blobs))]
     if caption:
         media[0]["caption"] = caption
         media[0]["parse_mode"] = "HTML"
@@ -249,6 +256,22 @@ def _send_range(blobs, caption, sent):
         return sent
 
     if len(blobs) <= 10:
+        if AS_DOCUMENT:
+            # everything goes as a document: no 10 MB split, no recompression
+            if _group(blobs, caption):
+                sent[0] += len(blobs)
+                return sent
+            if len(blobs) == 1:
+                if tg("sendDocument",
+                      files={"document": ("p.jpg", blobs[0], "image/jpeg")},
+                      chat_id=CHAT, disable_notification="true",
+                      caption=caption, parse_mode="HTML" if caption else None):
+                    sent[0] += 1
+                return sent
+            mid = len(blobs) // 2
+            _send_range(blobs[:mid], caption, sent)
+            _send_range(blobs[mid:], None, sent)
+            return sent
         # Telegram refuses >10 MB photos outright, so send those as documents.
         photos = [b for b in blobs if len(b) <= MAX_BYTES]
         oversize = [b for b in blobs if len(b) > MAX_BYTES]
