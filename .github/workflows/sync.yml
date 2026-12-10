@@ -41,6 +41,7 @@ jobs:
           SP_CHAT_ID: ${{ secrets.TORR_OWNER_ID }}
           GH_PAT: ${{ secrets.STATE_TOKEN }}
           SP_MAX: "12"
+          TG_AS_DOCUMENT: "1"    # keep originals untouched
         working-directory: scripts
         run: |
           set +e
