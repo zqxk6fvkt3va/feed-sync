@@ -24,9 +24,9 @@ from _tg import tg, prepare_photos, send_album
 
 STATE_NAME = "xtorrents.json"
 # seconds allowed for downloading one item's photos; past that we send what we have
-PHOTO_BUDGET = float(os.environ.get("XT_PHOTO_BUDGET", "240"))
+PHOTO_BUDGET = float(os.environ.get("XT_PHOTO_BUDGET", "120"))
 # whole-run budget; the job is cancelled at 25 min, so stop well before that
-RUN_BUDGET = float(os.environ.get("XT_RUN_BUDGET", "780"))
+RUN_BUDGET = float(os.environ.get("XT_RUN_BUDGET", "1500"))
 CHAT = os.environ.get("XT_CHAT_ID", "")
 API = _tg.API
 
@@ -198,24 +198,51 @@ def _run():
         print("XXTORRENT_ERROR: antibot not solved", file=sys.stderr)
         return 2
 
-    rows = []
-    for p in (1, 2):
+    # The listing does NOT order by id: page 1 can hold ids that are numerically
+    # higher than page 4. Skimming two pages therefore misses most new uploads.
+    # Walk pages until one comes back fully seen (or the page budget runs out),
+    # and keep going across runs for anything still left over.
+    seen = load_state(STATE_NAME)          # {sha256(id)[:32]: iso date}
+    depth = int(os.environ.get("XT_PAGES", "12"))
+    rows, by_id = [], {}
+
+    for p in range(1, depth + 1):
         url = SITE if p == 1 else f"{SITE}page/{p}/"
         html = s.get(url, headers=H, timeout=30).text
         if "/antibot/index.php" in html:
             solve_antibot(s)
             html = s.get(url, headers=H, timeout=30).text
-        rows += parse_listing(html)
+        got = parse_listing(html)
+        if not got:
+            print(f"page {p}: empty, stopping", file=sys.stderr)
+            break
+        fresh_here = 0
+        for r in got:
+            if r["id"] in by_id:
+                continue
+            by_id[r["id"]] = r
+            rows.append(r)
+            if hid(r["id"]) not in seen:
+                fresh_here += 1
+        print(f"page {p}: {len(got)} rows, {fresh_here} unseen", file=sys.stderr)
+        # a whole page of already-seen items means we have caught up
+        if fresh_here == 0 and p > 1:
+            print(f"page {p} fully seen - caught up", file=sys.stderr)
+            break
+        time.sleep(1.2)                     # be polite to the site
 
-    seen = load_state(STATE_NAME)          # {sha256(id)[:32]: iso date}
     new = [r for r in rows if hid(r["id"]) not in seen]
+    print(f"scanned {len(rows)} rows, {len(new)} unseen", file=sys.stderr)
     if not new:
         return 0
 
     # HARD CAP. Every item costs one message + 1-3 albums, so a big backlog is
     # what actually blows the 25-minute runner budget and the per-chat rate
     # limit. Six per run keeps a single run well under both.
-    cap = int(os.environ.get("XT_MAX", "6"))
+    # The cap is a safety net, not the real limiter: RUN_BUDGET decides how much
+    # fits in one run, and anything not reached simply stays unseen for the next
+    # one. Set high so a backlog drains as fast as the clock allows.
+    cap = int(os.environ.get("XT_MAX", "40"))
     todo = new[:cap]
     if len(new) > cap:
         print(f"{len(new) - cap} more items deferred to the next run",
@@ -265,8 +292,12 @@ def _run():
         blobs = prepare_photos(o["photos"], deadline=PHOTO_BUDGET)
         if send_album(blobs, line_for(i, o)):
             sent += 1
-        seen[hid(o["id"])] = now
-        save_state(STATE_NAME, seen)        # incremental: survives a mid-run kill
+            # ONLY mark delivered items as seen. Marking a failed one buries it
+            # forever: the next run would treat it as done and never retry.
+            seen[hid(o["id"])] = now
+            save_state(STATE_NAME, seen)    # incremental: survives a mid-run kill
+        else:
+            print(f"not delivered, will retry: {o['id']}", file=sys.stderr)
         time.sleep(1.5)
 
     print(f"delivered {sent}/{len(items)}", file=sys.stderr)
