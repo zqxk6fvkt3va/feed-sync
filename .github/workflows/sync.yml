@@ -42,6 +42,7 @@ jobs:
           GH_PAT: ${{ secrets.STATE_TOKEN }}
           SP_MAX: "12"
           TG_AS_DOCUMENT: "1"    # keep originals untouched
+          XT_PAGES: "12"          # the listing is not ordered by id
         working-directory: scripts
         run: |
           set +e
