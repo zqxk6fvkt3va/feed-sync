@@ -38,13 +38,10 @@ jobs:
           TORR_BOT_TOKEN: ${{ secrets.TORR_BOT_TOKEN }}
           TORR_OWNER_ID: ${{ secrets.TORR_OWNER_ID }}
           XT_CHAT_ID: ${{ secrets.TORR_OWNER_ID }}
-          SP_CHAT_ID: ${{ secrets.TORR_OWNER_ID }}
           GH_PAT: ${{ secrets.STATE_TOKEN }}
-          SP_MAX: "12"
           TG_AS_DOCUMENT: "1"    # keep originals untouched
           XT_PAGES: "12"          # the listing is not ordered by id
         working-directory: scripts
         run: |
           set +e
           python xt_monitor.py; echo "xt exit=$?"
-          python sp_monitor.py; echo "sp exit=$?"
